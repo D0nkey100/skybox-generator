@@ -10,8 +10,12 @@ internal readonly record struct RenderTarget(int Fbo, int Width, int Height);
 internal sealed unsafe class SkyRenderer
 {
     readonly GL _gl;
-    readonly int _progSky, _progStars, _progBodies;
-    readonly int _vaoTri, _vaoStars, _vboCorner, _vboStars;
+    readonly string _header;
+    int _progSky, _progStars, _progBodies, _progShape, _progMesh;   // each is built the first time it is needed
+    public readonly System.Text.StringBuilder BuildLog = new();
+    readonly int _vaoTri, _vaoStars, _vboCorner, _vboStars, _vaoQuad, _vaoMesh, _vboMesh;
+    int _meshVerts;
+    string _meshSig = "";
     readonly Dictionary<(int, string), int> _locs = new();
     int _starCount;
     string _starSig = "";
@@ -22,10 +26,7 @@ internal sealed unsafe class SkyRenderer
     public SkyRenderer(GL gl, bool es)
     {
         _gl = gl;
-        string h = Shaders.Header(es);
-        _progSky = gl.CompileProgram(h + Shaders.FullscreenVertex, h + Shaders.SkyFragment, "sky");
-        _progStars = gl.CompileProgram(h + Shaders.StarVertex, h + Shaders.StarFragment, "stars");
-        _progBodies = gl.CompileProgram(h + Shaders.FullscreenVertex, h + Shaders.BodiesFragment, "bodies");
+        _header = Shaders.Header(es);
 
         _vaoTri = gl.GenVertexArray();
 
@@ -46,18 +47,55 @@ internal sealed unsafe class SkyRenderer
         gl.EnableVertexAttribArray(2);
         gl.VertexAttribPointer(2, 3, GL.FLOAT, false, stride, 4 * sizeof(float));
         gl.VertexAttribDivisor(2, 1);
+        // A plain square (for shapes).
+        _vaoQuad = gl.GenVertexArray();
+        gl.BindVertexArray(_vaoQuad);
+        gl.BindBuffer(GL.ARRAY_BUFFER, _vboCorner);
+        gl.EnableVertexAttribArray(0);
+        gl.VertexAttribPointer(0, 2, GL.FLOAT, false, 0, 0);
+
+        // Triangles of the glowing 3D objects.
+        _vaoMesh = gl.GenVertexArray();
+        gl.BindVertexArray(_vaoMesh);
+        _vboMesh = gl.GenBuffer();
+        gl.BindBuffer(GL.ARRAY_BUFFER, _vboMesh);
+        int ms = ModelBuilder.FloatsPerVertex * sizeof(float);
+        gl.EnableVertexAttribArray(0);
+        gl.VertexAttribPointer(0, 3, GL.FLOAT, false, ms, 0);
+        gl.EnableVertexAttribArray(1);
+        gl.VertexAttribPointer(1, 3, GL.FLOAT, false, ms, 3 * sizeof(float));
+        gl.EnableVertexAttribArray(2);
+        gl.VertexAttribPointer(2, 2, GL.FLOAT, false, ms, 6 * sizeof(float));
+
         gl.BindVertexArray(0);
         gl.BindBuffer(GL.ARRAY_BUFFER, 0);
     }
+
+    int Program(ref int prog, string vertex, string fragment, string label)
+    {
+        if (prog != 0) return prog;
+        var sw = Stopwatch.StartNew();
+        prog = _gl.CompileProgram(_header + vertex, _header + fragment, label);
+        BuildLog.AppendLine($"shader '{label}' ready in {sw.ElapsedMilliseconds} ms");
+        return prog;
+    }
+
+    int ProgSky => Program(ref _progSky, Shaders.FullscreenVertex, Shaders.SkyFragment, "sky");
+    int ProgStars => Program(ref _progStars, Shaders.StarVertex, Shaders.StarFragment, "stars");
+    int ProgBodies => Program(ref _progBodies, Shaders.FullscreenVertex, Shaders.BodiesFragment, "sun and planets");
+    int ProgShape => Program(ref _progShape, Shaders.ShapeVertex, Shaders.ShapeFragment, "shapes");
+    int ProgMesh => Program(ref _progMesh, Shaders.MeshVertex, Shaders.MeshFragment, "objects");
 
     // ------------------------------------------------------------------------------------------
     //  THE one render function. Preview: any fov and size. Export: 90 degrees into a square target.
     //  Pixel (s, t) in -1..1 looks along normalize(forward + s*tanH*right + t*tanV*up).
     // ------------------------------------------------------------------------------------------
-    public void RenderView(SkyPreset p, Vector3 forward, Vector3 right, Vector3 up, double fovDeg, RenderTarget target)
+    //  'time' only moves the preview's animated patterns; export always passes 0.
+    public void RenderView(SkyPreset p, Vector3 forward, Vector3 right, Vector3 up, double fovDeg, RenderTarget target, double time = 0)
     {
         var gl = _gl;
         EnsureStars(p);
+        EnsureModels(p, time);
 
         gl.BindFramebuffer(GL.FRAMEBUFFER, target.Fbo);
         gl.Viewport(0, 0, target.Width, target.Height);
@@ -81,9 +119,11 @@ internal sealed unsafe class SkyRenderer
         }
 
         // 1. background + nebulae
-        Common(_progSky);
-        U4(_progSky, "uBgTop", Col.Parse(p.Background.Top), (float)p.Background.Sharpness);
-        U4(_progSky, "uBgBottom", Col.Parse(p.Background.Bottom), p.Background.Enabled ? 1 : 0);
+        Common(ProgSky);
+        U4(ProgSky, "uBgTop", Col.Parse(p.Background.Top), (float)p.Background.Sharpness);
+        U4(ProgSky, "uBgBottom", Col.Parse(p.Background.Bottom), p.Background.Enabled ? 1 : 0);
+        U4(ProgSky, "uBgMid", Col.Parse(p.Background.Middle), p.Background.UseMiddle ? 1 : 0);
+        U4(ProgSky, "uBgHorizon", Col.Parse(p.Background.HorizonColor), (float)p.Background.HorizonGlow);
         SetNebulae(p);
         gl.BindVertexArray(_vaoTri);
         gl.DrawArrays(GL.TRIANGLES, 0, 3);
@@ -93,26 +133,99 @@ internal sealed unsafe class SkyRenderer
         {
             gl.Enable(GL.BLEND);
             gl.BlendFunc(GL.ONE, GL.ONE);
-            Common(_progStars);
+            Common(ProgStars);
+            gl.Uniform1f(Loc(ProgStars, "uSparkle"), (float)Math.Clamp(p.Stars.Sparkle, 0, 1));
             gl.BindVertexArray(_vaoStars);
             gl.DrawArraysInstanced(GL.TRIANGLE_STRIP, 0, 4, _starCount);
         }
 
-        // 3. sun, then planets (planets hide what is behind them)
+        // 3. glowing 3D objects (added on top; the sun and planets drawn next will cover them)
+        if (p.Models.Enabled && _meshVerts > 0)
+        {
+            gl.Enable(GL.BLEND);
+            gl.BlendFunc(GL.ONE, GL.ONE);
+            Common(ProgMesh);
+            gl.BindVertexArray(_vaoMesh);
+            gl.DrawArrays(GL.TRIANGLES, 0, _meshVerts);
+        }
+
+        // 4. shapes marked "behind planets"
+        DrawShapes(p, true, time, Common);
+
+        // 5. sun, then planets (planets hide what is behind them)
         bool planets = p.Planets.Enabled && p.Planets.Bodies.Count > 0;
         if (p.Sun.Enabled || planets)
         {
             gl.Enable(GL.BLEND);
             gl.BlendFunc(GL.ONE, GL.ONE_MINUS_SRC_ALPHA);
-            Common(_progBodies);
+            Common(ProgBodies);
             SetBodies(p, planets);
             gl.BindVertexArray(_vaoTri);
             gl.DrawArrays(GL.TRIANGLES, 0, 3);
         }
 
+        // 6. the other shapes, in front of everything
+        DrawShapes(p, false, time, Common);
+
         gl.Disable(GL.BLEND);
         gl.BindVertexArray(0);
         gl.UseProgram(0);
+    }
+
+    void DrawShapes(SkyPreset p, bool behind, double time, Action<int> common)
+    {
+        if (!p.Shapes.Enabled) return;
+        var gl = _gl;
+        bool bound = false;
+        for (int i = 0; i < p.Shapes.Items.Count; i++)
+        {
+            var s = p.Shapes.Items[i];
+            int n = Math.Min(s.Points.Count / 2, SkyShape.MaxCorners);
+            if (s.BehindPlanets != behind || n < 3) continue;
+            if (!bound)
+            {
+                gl.Enable(GL.BLEND);
+                gl.BlendFunc(GL.ONE, GL.ONE_MINUS_SRC_ALPHA);
+                common(ProgShape);
+                gl.BindVertexArray(_vaoQuad);
+                bound = true;
+            }
+            Camera.Basis(s.Yaw, s.Pitch, out var f, out var r, out var u);
+            double rot = s.Rotation * Math.PI / 180;
+            var r2 = (float)Math.Cos(rot) * r + (float)Math.Sin(rot) * u;
+            var u2 = -(float)Math.Sin(rot) * r + (float)Math.Cos(rot) * u;
+            U3(ProgShape, "uSF", f); U3(ProgShape, "uSR", r2); U3(ProgShape, "uSU", u2);
+            gl.Uniform1f(Loc(ProgShape, "uExt"), (float)Math.Tan(Math.Clamp(s.Size, 0.2, 75) * Math.PI / 180));
+            var pts = new float[64];
+            for (int k = 0; k < n * 2; k++) pts[k] = (float)s.Points[k];
+            gl.Uniform1i(Loc(ProgShape, "uN"), n);
+            U4v(ProgShape, "uPts", pts, 16);
+            U4(ProgShape, "uFillA", Col.Parse(s.FillColorA), Math.Clamp(s.Fill, 0, SkyShape.FillNames.Length - 1));
+            U4(ProgShape, "uFillB", Col.Parse(s.FillColorB), (float)Math.Max(s.FillScale, 0.05));
+            U4(ProgShape, "uBordA", Col.Parse(s.BorderColorA), Math.Clamp(s.Border, 0, SkyShape.BorderNames.Length - 1));
+            U4(ProgShape, "uBordB", Col.Parse(s.BorderColorB), (float)Math.Max(s.BorderWidth, 0.004));
+            gl.Uniform4f(Loc(ProgShape, "uParam"), (float)s.Opacity, (float)s.Glow, (float)s.Wobble, (float)(s.Phase * 12 + time));
+            var rng = new Rng(p.Seed, 500 + i);
+            gl.Uniform4f(Loc(ProgShape, "uParam2"), s.Additive ? 1 : 0, (float)(rng.Next() * 40), 0, 0);
+            gl.DrawArrays(GL.TRIANGLE_STRIP, 0, 4);
+        }
+    }
+
+    void EnsureModels(SkyPreset p, double time)
+    {
+        string sig = p.Seed + "|" + time.ToString("R") + "|" + JsonSerializer.Serialize(p.Models);
+        if (sig == _meshSig) return;
+        _meshSig = sig;
+        var v = new List<float>();
+        if (p.Models.Enabled)
+            for (int i = 0; i < Math.Min(p.Models.Items.Count, ModelLayer.Max); i++)
+                ModelBuilder.Build(v, p.Models.Items[i], p.Seed, i, time * 0.02);
+        _meshVerts = v.Count / ModelBuilder.FloatsPerVertex;
+        var data = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(v);
+        _gl.BindBuffer(GL.ARRAY_BUFFER, _vboMesh);
+        fixed (float* ptr = data)
+            _gl.BufferData(GL.ARRAY_BUFFER, Math.Max(data.Length, 1) * sizeof(float), data.Length == 0 ? null : ptr, GL.STATIC_DRAW);
+        _gl.BindBuffer(GL.ARRAY_BUFFER, 0);
     }
 
     /// <summary>Renders into an off-screen image. Returns RGBA bytes, top row first, fully opaque.</summary>
@@ -201,28 +314,28 @@ internal sealed unsafe class SkyRenderer
             if (!nb.Enabled) continue;
             var rng = new Rng(p.Seed, 100 + i);   // tied to the slot, so switching one off leaves the others alone
             Put(a, n, (float)nb.Scale, (float)nb.Fluidity, (float)nb.Density, (float)nb.Softness);
-            Put(b, n, Math.Clamp(nb.Detail, 1, 8), (float)nb.Strength, (float)(Math.Max(nb.BandWidth, 0.5) * Math.PI / 180), 0);
-            Put(off, n, (float)(rng.Next() * 100 - 50), (float)(rng.Next() * 100 - 50), (float)(rng.Next() * 100 - 50), 0);
+            Put(b, n, Math.Clamp(nb.Detail, 1, 8), (float)nb.Strength, (float)(Math.Max(nb.BandWidth, 0.5) * Math.PI / 180), Math.Clamp(nb.Style, 0, 2));
+            Put(off, n, (float)(rng.Next() * 100 - 50), (float)(rng.Next() * 100 - 50), (float)(rng.Next() * 100 - 50), (float)Math.Clamp(nb.Contrast, 0, 1));
             Put(c1, n, Col.Parse(nb.Color1), 0);
             Put(c2, n, Col.Parse(nb.Color2), 0);
             Put(c3, n, Col.Parse(nb.Color3), nb.UseThirdColor ? 1 : 0);
             Put(band, n, Camera.Dir(nb.BandYaw, nb.BandPitch), nb.BandEnabled ? 1 : 0);
             n++;
         }
-        _gl.Uniform1i(Loc(_progSky, "uNebCount"), n);
-        U4v(_progSky, "uNebA", a, 3); U4v(_progSky, "uNebB", b, 3); U4v(_progSky, "uNebOff", off, 3);
-        U4v(_progSky, "uNebC1", c1, 3); U4v(_progSky, "uNebC2", c2, 3); U4v(_progSky, "uNebC3", c3, 3);
-        U4v(_progSky, "uNebBand", band, 3);
+        _gl.Uniform1i(Loc(ProgSky, "uNebCount"), n);
+        U4v(ProgSky, "uNebA", a, 3); U4v(ProgSky, "uNebB", b, 3); U4v(ProgSky, "uNebOff", off, 3);
+        U4v(ProgSky, "uNebC1", c1, 3); U4v(ProgSky, "uNebC2", c2, 3); U4v(ProgSky, "uNebC3", c3, 3);
+        U4v(ProgSky, "uNebBand", band, 3);
     }
 
     void SetBodies(SkyPreset p, bool planets)
     {
         const double D2R = Math.PI / 180;
         var sunDir = Camera.Dir(p.Sun.Yaw, p.Sun.Pitch);
-        U4(_progBodies, "uSunDir", sunDir, p.Sun.Enabled ? 1 : 0);
-        U4(_progBodies, "uSunCol", Col.Parse(p.Sun.Color), (float)(Math.Max(p.Sun.Size, 0.05) * D2R));
-        _gl.Uniform4f(Loc(_progBodies, "uSunGlow"), (float)(p.Sun.GlowSize * D2R), (float)p.Sun.GlowStrength, 0, 0);
-        U3(_progBodies, "uLight", sunDir);   // planets are lit from the sun direction even when the sun is switched off
+        U4(ProgBodies, "uSunDir", sunDir, p.Sun.Enabled ? 1 : 0);
+        U4(ProgBodies, "uSunCol", Col.Parse(p.Sun.Color), (float)(Math.Max(p.Sun.Size, 0.05) * D2R));
+        _gl.Uniform4f(Loc(ProgBodies, "uSunGlow"), (float)(p.Sun.GlowSize * D2R), (float)p.Sun.GlowStrength, Math.Clamp(p.Sun.Rays, 0, 32), (float)p.Sun.RayLength);
+        U3(ProgBodies, "uLight", sunDir);   // planets are lit from the sun direction even when the sun is switched off
 
         const int M = PlanetSettings.MaxBodies;
         var dir = new float[M * 4]; var axis = new float[M * 4]; var colA = new float[M * 4]; var colB = new float[M * 4];
@@ -234,7 +347,7 @@ internal sealed unsafe class SkyRenderer
             {
                 var rng = new Rng(p.Seed, 200 + n);
                 Put(dir, n, Camera.Dir(body.Yaw, body.Pitch), (float)(Math.Clamp(body.Size, 0.2, 60) * D2R));
-                Put(axis, n, Planets.Axis(body), Math.Clamp(body.Style, 0, 3));
+                Put(axis, n, Planets.Axis(body), Math.Clamp(body.Style, 0, PlanetSettings.StyleNames.Length - 1));
                 Put(colA, n, Col.Parse(body.ColorA), (float)(rng.Next() * 50));
                 Put(colB, n, Col.Parse(body.ColorB), 0);
                 Put(rim, n, Col.Parse(body.RimColor), (float)body.RimStrength);
@@ -243,10 +356,10 @@ internal sealed unsafe class SkyRenderer
                 n++;
             }
         }
-        _gl.Uniform1i(Loc(_progBodies, "uPCount"), n);
-        U4v(_progBodies, "uPDir", dir, M); U4v(_progBodies, "uPAxis", axis, M);
-        U4v(_progBodies, "uPColA", colA, M); U4v(_progBodies, "uPColB", colB, M);
-        U4v(_progBodies, "uPRim", rim, M); U4v(_progBodies, "uPRing", ring, M); U4v(_progBodies, "uPRingP", ringP, M);
+        _gl.Uniform1i(Loc(ProgBodies, "uPCount"), n);
+        U4v(ProgBodies, "uPDir", dir, M); U4v(ProgBodies, "uPAxis", axis, M);
+        U4v(ProgBodies, "uPColA", colA, M); U4v(ProgBodies, "uPColB", colB, M);
+        U4v(ProgBodies, "uPRim", rim, M); U4v(ProgBodies, "uPRing", ring, M); U4v(ProgBodies, "uPRingP", ringP, M);
     }
 
     static void Put(float[] arr, int i, float x, float y, float z, float w)

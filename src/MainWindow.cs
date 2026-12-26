@@ -1,7 +1,9 @@
-using System.Globalization;
+using System.Diagnostics;
+using System.Numerics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Shapes;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -10,36 +12,62 @@ using Avalonia.Threading;
 
 namespace SkyboxGenerator;
 
-internal sealed class MainWindow : Window
+/// <summary>The window: top bar, preview with mouse handling, and (in MainWindow.Panel.cs) the settings panel.</summary>
+internal sealed partial class MainWindow : Window
 {
     SkyPreset _p = Examples.RingedPlanet();
+    readonly AppSettings _settings = AppSettings.Load();
     readonly SkyControl _sky = new();
+    readonly Panel _host = new() { Background = Brushes.Black };
+    readonly Canvas _overlay = new() { IsHitTestVisible = false };
+    readonly Ellipse _selRing = new() { Stroke = Brushes.White, StrokeThickness = 1.5, StrokeDashArray = new Avalonia.Collections.AvaloniaList<double> { 4, 4 }, IsVisible = false };
+    readonly Polyline _strokeLine = new() { Stroke = Brushes.White, StrokeThickness = 2, IsVisible = false };
     readonly StackPanel _side = new() { Spacing = 6, Margin = new Thickness(8) };
-    readonly TextBox _name = new() { Width = 170, VerticalAlignment = VerticalAlignment.Center };
+    readonly TextBox _name = new() { Width = 160, VerticalAlignment = VerticalAlignment.Center };
     readonly NumericUpDown _seed = new()
     {
-        Minimum = 0, Maximum = 999999999, Increment = 1, FormatString = "0", Width = 150,
+        Minimum = 0, Maximum = 999999999, Increment = 1, FormatString = "0", Width = 140,
         VerticalAlignment = VerticalAlignment.Center,
     };
     readonly ComboBox _size = new() { ItemsSource = new[] { "1024 px", "2048 px" }, VerticalAlignment = VerticalAlignment.Center };
+    readonly ToggleButton _draw = new() { Content = "Draw a shape" };
+    readonly Button _folder = new() { Content = "Export folder" };
     readonly TextBlock _status = new() { VerticalAlignment = VerticalAlignment.Center, Opacity = 0.8, TextTrimming = TextTrimming.CharacterEllipsis };
     readonly TextBlock _hint = new()
     {
-        Margin = new Thickness(10), IsHitTestVisible = false, Opacity = 0.75, Foreground = Brushes.White,
-        HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom,
+        Margin = new Thickness(10), IsHitTestVisible = false, Opacity = 0.8, Foreground = Brushes.White, FontSize = 12,
+        HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, TextWrapping = TextWrapping.Wrap,
     };
     readonly Dictionary<string, bool> _expanded = new();
-    readonly DispatcherTimer _spinTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
-    bool _loading;
+    readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
+    bool _loading, _spin, _motion;
     readonly bool _expandAll;
-    DateTime _lastSpin;
+    DateTime _lastTick;
+    string? _selected;   // key of the selected sky object, e.g. "Planet 2"
+    Action<Point>? _press, _move;
+    Action? _release;
+    Action<double, bool, bool>? _wheel;
+
+    // ---- used by the self-test to act like a mouse
+    internal SkyPreset Current => _p;
+    internal string? SelectedKey => _selected;
+    internal Size PreviewSize => _host.Bounds.Size;
+    internal void TestLoad(SkyPreset p) { _sky.Yaw = 0; _sky.Pitch = 0; _sky.Fov = 70; SetPreset(p); }
+    internal void TestPress(Point p) => _press!(p);
+    internal void TestMove(Point p) => _move!(p);
+    internal void TestRelease() => _release!();
+    internal void TestWheel(double delta, bool ctrl, bool shift) => _wheel!(delta, ctrl, shift);
+    internal void TestDrawMode(bool on) => _draw.IsChecked = on;
+    internal Point? TestScreenAt(Vector3 d) => ScreenAt(d);
+    internal Vector3 TestDirAt(Point p) => DirAt(p);
+    internal double TestCameraYaw => _sky.Yaw;
 
     public MainWindow(string[] args)
     {
         _expandAll = args.Contains("--expand-all");   // opens every section at start (handy for checking the layout)
         Title = "Skybox Generator";
-        Width = 1500;
-        Height = 900;
+        Width = 1560;
+        Height = 920;
         MinWidth = 900;
         MinHeight = 500;
 
@@ -50,26 +78,38 @@ internal sealed class MainWindow : Window
 
         var scroll = new ScrollViewer
         {
-            Content = _side, Width = 390,
+            Content = _side, Width = 400,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
         };
         DockPanel.SetDock(scroll, Dock.Right);
         root.Children.Add(scroll);
 
-        var host = new Panel { Background = Brushes.Black, Cursor = new Cursor(StandardCursorType.SizeAll) };
-        host.Children.Add(_sky);
-        host.Children.Add(_hint);
-        root.Children.Add(host);
+        _overlay.Children.Add(_selRing);
+        _overlay.Children.Add(_strokeLine);
+        _host.Children.Add(_sky);
+        _host.Children.Add(_overlay);
+        _host.Children.Add(_hint);
+        root.Children.Add(_host);
         Content = root;
 
-        HookLookAround(host);
+        HookMouse();
+        if (args.Contains("--picker"))   // shows only the colour picker (handy for checking it)
+        {
+            Content = new Border { Background = new SolidColorBrush(Color.Parse("#2b2b2b")), Child = ColorPicker.Build(Color.Parse("#40c8ff"), _ => { }) };
+            Width = 300; Height = 520; MinWidth = 100; MinHeight = 100;
+            return;
+        }
+        _host.SizeChanged += (_, _) => UpdateOverlay();
         _sky.InitFailed += () => _hint.Text = "OpenGL could not start: " + _sky.InitError;
-        _spinTimer.Tick += (_, _) =>
+        _timer.Tick += (_, _) =>
         {
             var now = DateTime.UtcNow;
-            _sky.Spin = (_sky.Spin + (now - _lastSpin).TotalSeconds * 3.0) % 360;   // 3 degrees per second
-            _lastSpin = now;
+            double dt = (now - _lastTick).TotalSeconds;
+            _lastTick = now;
+            if (_spin) _sky.Spin = (_sky.Spin + dt * 3.0) % 360;   // 3 degrees per second
+            if (_motion) _sky.Time += dt;
+            UpdateOverlay();
             _sky.Redraw();
         };
 
@@ -78,11 +118,11 @@ internal sealed class MainWindow : Window
         int st = Array.IndexOf(args, "--selftest");
         if (st >= 0)
         {
-            string outDir = st + 1 < args.Length ? args[st + 1] : Path.Combine(AppContext.BaseDirectory, "selftest");
+            string outDir = st + 1 < args.Length ? args[st + 1] : System.IO.Path.Combine(AppContext.BaseDirectory, "selftest");
             Opened += async (_, _) =>
             {
                 await Task.Delay(800);
-                bool ok = await SelfTest.Run(_sky, outDir);
+                bool ok = await SelfTest.Run(_sky, outDir, this);
                 Program.ExitCode = ok ? 0 : 1;
                 Close();
             };
@@ -94,7 +134,12 @@ internal sealed class MainWindow : Window
     Control BuildTopBar()
     {
         var bar = new WrapPanel { Margin = new Thickness(8, 6), Orientation = Orientation.Horizontal };
-        void Add(Control c) { c.Margin = new Thickness(0, 2, 8, 2); bar.Children.Add(c); }
+        void Add(Control c, string? tip = null)
+        {
+            c.Margin = new Thickness(0, 2, 8, 2);
+            if (tip != null) ToolTip.SetTip(c, tip);
+            bar.Children.Add(c);
+        }
         TextBlock Label(string t) => new() { Text = t, VerticalAlignment = VerticalAlignment.Center };
 
         Add(Label("Sky name"));
@@ -109,9 +154,18 @@ internal sealed class MainWindow : Window
             Changed();
         };
         Add(_seed);
-        var random = new Button { Content = "Random" };
+        var random = new Button { Content = "Random seed" };
         random.Click += (_, _) => _seed.Value = Random.Shared.Next(1, 1000000000);
-        Add(random);
+        Add(random, "New star positions and cloud patterns");
+
+        var look = new Button { Content = "Random look", FontWeight = FontWeight.SemiBold };
+        look.Click += (_, _) =>
+        {
+            Randomiser.Apply(_p, Random.Shared);
+            RebuildSide();
+            Changed();
+        };
+        Add(look, "New colours and styles for every layer. Positions and sizes stay.");
 
         var examples = new ComboBox { PlaceholderText = "Examples", ItemsSource = Examples.All.Select(e => e.Name).ToArray(), MinWidth = 120 };
         examples.SelectionChanged += (_, _) =>
@@ -123,9 +177,16 @@ internal sealed class MainWindow : Window
         };
         Add(examples);
 
+        _draw.IsCheckedChanged += (_, _) =>
+        {
+            _host.Cursor = new Cursor(_draw.IsChecked == true ? StandardCursorType.Cross : StandardCursorType.Arrow);
+            UpdateHint();
+        };
+        Add(_draw, "Switch on, then drag an outline on the sky. It becomes a shape you can fill and move.");
+
         var save = new Button { Content = "Save preset" };
         save.Click += async (_, _) => await SavePreset();
-        Add(save);
+        Add(save, "Writes sky.json only (no pictures)");
         var load = new Button { Content = "Load preset" };
         load.Click += async (_, _) => await LoadPreset();
         Add(load);
@@ -134,59 +195,288 @@ internal sealed class MainWindow : Window
         Add(_size);
         var export = new Button { Content = "Export", FontWeight = FontWeight.SemiBold };
         export.Click += async (_, _) => await Export();
-        Add(export);
+        Add(export, "Writes the six pictures, sky.json and the test set into a folder named after the sky");
+        _folder.Click += async (_, _) => await ChooseExportFolder();
+        Add(_folder);
+        var open = new Button { Content = "Open folder" };
+        open.Click += (_, _) => OpenExportFolder();
+        Add(open, "Shows the export folder in the file manager");
+        UpdateFolderTip();
 
         var spin = new ToggleSwitch { OnContent = "Preview spin", OffContent = "Preview spin", VerticalAlignment = VerticalAlignment.Center };
         spin.IsCheckedChanged += (_, _) =>
         {
-            if (spin.IsChecked == true) { _lastSpin = DateTime.UtcNow; _spinTimer.Start(); }
-            else { _spinTimer.Stop(); _sky.Spin = 0; _sky.Redraw(); }
+            _spin = spin.IsChecked == true;
+            if (!_spin) _sky.Spin = 0;
+            UpdateTimer();
         };
-        Add(spin);
+        Add(spin, "Slowly turns the sky. Never exported.");
+        var motion = new ToggleSwitch { OnContent = "Preview motion", OffContent = "Preview motion", VerticalAlignment = VerticalAlignment.Center };
+        motion.IsCheckedChanged += (_, _) =>
+        {
+            _motion = motion.IsChecked == true;
+            if (!_motion) _sky.Time = 0;
+            UpdateTimer();
+        };
+        Add(motion, "Plays the moving borders, fills and glowing objects. The export is a still: it uses each one's Moment slider.");
 
         Add(_status);
         return bar;
     }
 
-    void HookLookAround(Panel host)
+    void UpdateTimer()
+    {
+        if (_spin || _motion) { _lastTick = DateTime.UtcNow; _timer.Start(); }
+        else _timer.Stop();
+        UpdateOverlay();
+        _sky.Redraw();
+    }
+
+    // ------------------------------------------------------------------ mouse: look, pick, move, draw
+
+    /// <summary>Something in the sky that can be clicked and dragged.</summary>
+    sealed record Handle(string Key, string Parent, Func<double> Yaw, Func<double> Pitch, Func<double> Size,
+        Action<double, double> Move, Action<double> Resize, Action<double>? Turn);
+
+    List<Handle> Handles()
+    {
+        var list = new List<Handle>();
+        void Shapes(bool behind)
+        {
+            if (!_p.Shapes.Enabled) return;
+            for (int i = _p.Shapes.Items.Count - 1; i >= 0; i--)
+            {
+                var s = _p.Shapes.Items[i];
+                if (s.BehindPlanets != behind) continue;
+                list.Add(new Handle("Shape " + (i + 1), "Shapes", () => s.Yaw, () => s.Pitch, () => s.Size,
+                    (y, p) => { s.Yaw = y; s.Pitch = p; }, v => s.Size = Math.Clamp(v, 0.5, 70), d => s.Rotation = Wrap(s.Rotation + d)));
+            }
+        }
+        Shapes(false);   // topmost things first
+        if (_p.Planets.Enabled)
+            for (int i = _p.Planets.Bodies.Count - 1; i >= 0; i--)
+            {
+                var b = _p.Planets.Bodies[i];
+                list.Add(new Handle("Planet " + (i + 1), "Planets", () => b.Yaw, () => b.Pitch, () => b.Size,
+                    (y, p) => { b.Yaw = y; b.Pitch = p; }, v => b.Size = Math.Clamp(v, 0.5, 40), d => b.RingTilt = Math.Clamp(b.RingTilt + d, -90, 90)));
+            }
+        if (_p.Sun.Enabled)
+            list.Add(new Handle("Sun", "Sun", () => _p.Sun.Yaw, () => _p.Sun.Pitch, () => Math.Max(_p.Sun.Size, 2),
+                (y, p) => { _p.Sun.Yaw = y; _p.Sun.Pitch = p; }, v => _p.Sun.Size = Math.Clamp(v, 0.5, 15), null));
+        Shapes(true);
+        if (_p.Models.Enabled)
+            for (int i = _p.Models.Items.Count - 1; i >= 0; i--)
+            {
+                var m = _p.Models.Items[i];
+                list.Add(new Handle("Object " + (i + 1), "Objects", () => m.Yaw, () => m.Pitch, () => m.Size,
+                    (y, p) => { m.Yaw = y; m.Pitch = p; }, v => m.Size = Math.Clamp(v, 0.5, 60), d => m.RotZ = Wrap(m.RotZ + d)));
+            }
+        return list;
+    }
+
+    static double Wrap(double deg) => ((deg + 180) % 360 + 360) % 360 - 180;
+
+    Handle? Selected() => _selected == null ? null : Handles().FirstOrDefault(h => h.Key == _selected);
+
+    void ViewBasis(out Vector3 f, out Vector3 r, out Vector3 u, out double tanH, out double tanV)
+    {
+        Camera.Basis(_sky.Yaw + _sky.Spin, _sky.Pitch, out f, out r, out u);
+        tanV = Math.Tan(_sky.Fov * Math.PI / 360);
+        tanH = tanV * _host.Bounds.Width / Math.Max(1, _host.Bounds.Height);
+    }
+
+    /// <summary>Sky direction under a point of the preview.</summary>
+    Vector3 DirAt(Point pos)
+    {
+        ViewBasis(out var f, out var r, out var u, out double tanH, out double tanV);
+        double s = pos.X / Math.Max(1, _host.Bounds.Width) * 2 - 1, t = 1 - pos.Y / Math.Max(1, _host.Bounds.Height) * 2;
+        return Vector3.Normalize(f + (float)(s * tanH) * r + (float)(t * tanV) * u);
+    }
+
+    /// <summary>Where a sky direction lands in the preview (null when behind the viewer).</summary>
+    Point? ScreenAt(Vector3 d)
+    {
+        ViewBasis(out var f, out var r, out var u, out double tanH, out double tanV);
+        float z = Vector3.Dot(d, f);
+        if (z < 0.05f) return null;
+        double x = Vector3.Dot(d, r) / z / tanH, y = Vector3.Dot(d, u) / z / tanV;
+        return new Point((x + 1) / 2 * _host.Bounds.Width, (1 - y) / 2 * _host.Bounds.Height);
+    }
+
+    void HookMouse()
     {
         Point last = default;
-        bool dragging = false;
-        host.PointerPressed += (_, e) =>
+        int mode = 0;   // 0 nothing, 1 looking, 2 moving an object, 3 drawing
+        Handle? moving = null;
+        Vector3 grabOffset = default;
+        var stroke = new List<Vector3>();
+        var strokePts = new List<Point>();
+
+        _host.PointerPressed += (_, e) =>
         {
-            if (!e.GetCurrentPoint(host).Properties.IsLeftButtonPressed) return;
-            dragging = true;
-            last = e.GetPosition(host);
-            e.Pointer.Capture(host);
+            if (!e.GetCurrentPoint(_host).Properties.IsLeftButtonPressed) return;
+            e.Pointer.Capture(_host);
+            _press!(e.GetPosition(_host));
         };
-        host.PointerReleased += (_, e) => { dragging = false; e.Pointer.Capture(null); };
-        host.PointerMoved += (_, e) =>
+        _host.PointerReleased += (_, e) => { e.Pointer.Capture(null); _release!(); };
+        _host.PointerMoved += (_, e) => _move!(e.GetPosition(_host));
+        _host.PointerWheelChanged += (_, e) =>
         {
-            if (!dragging) return;
-            var pos = e.GetPosition(host);
-            double degPerPixel = _sky.Fov / Math.Max(1, host.Bounds.Height);
+            // Shift can turn the wheel sideways, so take whichever direction moved.
+            double delta = Math.Abs(e.Delta.Y) > Math.Abs(e.Delta.X) ? e.Delta.Y : e.Delta.X;
+            _wheel!(delta, e.KeyModifiers.HasFlag(KeyModifiers.Control), e.KeyModifiers.HasFlag(KeyModifiers.Shift));
+        };
+
+        _press = pos =>
+        {
+            last = pos;
+            var dir = DirAt(pos);
+
+            if (_draw.IsChecked == true)
+            {
+                mode = 3;
+                stroke.Clear(); strokePts.Clear();
+                stroke.Add(dir); strokePts.Add(pos);
+                _strokeLine.Points = new List<Point>(strokePts);
+                _strokeLine.IsVisible = true;
+                return;
+            }
+
+            moving = null;
+            foreach (var h in Handles())
+            {
+                var hd = Camera.Dir(h.Yaw(), h.Pitch());
+                double ang = Math.Acos(Math.Clamp(Vector3.Dot(hd, dir), -1f, 1f)) * 180 / Math.PI;
+                if (ang <= Math.Max(h.Size(), 1.5)) { moving = h; grabOffset = hd - dir; break; }
+            }
+            if (moving != null)
+            {
+                mode = 2;
+                Select(moving.Key, moving.Parent);
+            }
+            else
+            {
+                mode = 1;
+                if (_selected != null) { _selected = null; UpdateOverlay(); UpdateHint(); }
+            }
+        };
+
+        _release = () =>
+        {
+            if (mode == 3)
+            {
+                _strokeLine.IsVisible = false;
+                _draw.IsChecked = false;
+                var shape = _p.Shapes.Items.Count < ShapeLayer.Max ? ShapeFactory.FromStroke(stroke) : null;
+                if (shape != null)
+                {
+                    _p.Shapes.Enabled = true;
+                    _p.Shapes.Items.Add(shape);
+                    Select("Shape " + _p.Shapes.Items.Count, "Shapes");
+                    _status.Text = "Shape added. Pick its fill and border on the right.";
+                }
+                else _status.Text = _p.Shapes.Items.Count >= ShapeLayer.Max ? $"There are already {ShapeLayer.Max} shapes." : "That was too small to be a shape. Drag a bigger outline.";
+                RebuildSide();
+                Changed();
+            }
+            else if (mode == 2) RebuildSide();   // the sliders now show the new position
+            mode = 0;
+        };
+
+        _move = pos =>
+        {
+            if (mode == 0) return;
+            if (mode == 3)
+            {
+                if (Math.Abs(pos.X - last.X) + Math.Abs(pos.Y - last.Y) < 3) return;
+                last = pos;
+                stroke.Add(DirAt(pos)); strokePts.Add(pos);
+                _strokeLine.Points = new List<Point>(strokePts);
+                return;
+            }
+            if (mode == 2 && moving != null)
+            {
+                var (yaw, pitch) = Camera.ToYawPitch(Vector3.Normalize(DirAt(pos) + grabOffset));
+                moving.Move(Math.Round(yaw, 2), Math.Round(pitch, 2));
+                Changed();
+                return;
+            }
+            double degPerPixel = _sky.Fov / Math.Max(1, _host.Bounds.Height);
             _sky.Yaw = (_sky.Yaw - (pos.X - last.X) * degPerPixel) % 360;   // the sky follows the mouse
             _sky.Pitch = Math.Clamp(_sky.Pitch + (pos.Y - last.Y) * degPerPixel, -90, 90);
             last = pos;
             UpdateHint();
+            UpdateOverlay();
             _sky.Redraw();
         };
-        host.PointerWheelChanged += (_, e) =>
+
+        _wheel = (delta, ctrl, shift) =>
         {
-            _sky.Fov = Math.Clamp(_sky.Fov - e.Delta.Y * 4, 20, 120);
+            var sel = Selected();
+            if (sel != null && ctrl)
+            {
+                sel.Resize(Math.Round(sel.Size() * (1 + 0.08 * delta), 2));
+                RebuildSide();
+                Changed();
+            }
+            else if (sel?.Turn != null && shift)
+            {
+                sel.Turn(5 * delta);
+                RebuildSide();
+                Changed();
+            }
+            else
+            {
+                _sky.Fov = Math.Clamp(_sky.Fov - delta * 4, 20, 120);
+                UpdateHint();
+                UpdateOverlay();
+                _sky.Redraw();
+            }
+        };
+
+        _host.DoubleTapped += (_, e) =>
+        {
+            if (_selected != null || _draw.IsChecked == true) return;
+            _sky.Fov = 70;
             UpdateHint();
+            UpdateOverlay();
             _sky.Redraw();
         };
-        host.DoubleTapped += (_, _) => { _sky.Fov = 70; UpdateHint(); _sky.Redraw(); };
+    }
+
+    void Select(string key, string parent)
+    {
+        _selected = key;
+        _expanded[parent] = true;
+        _expanded[key] = true;
+        UpdateOverlay();
+        UpdateHint();
+    }
+
+    void UpdateOverlay()
+    {
+        var sel = Selected();
+        Point? at = sel == null ? null : ScreenAt(Camera.Dir(sel.Yaw(), sel.Pitch()));
+        if (sel == null || at == null) { _selRing.IsVisible = false; return; }
+        double tanV = Math.Tan(_sky.Fov * Math.PI / 360);
+        double radius = Math.Max(8, Math.Tan(Math.Min(sel.Size(), 80) * Math.PI / 180) / tanV * _host.Bounds.Height / 2 * 1.15);
+        _selRing.Width = _selRing.Height = radius * 2;
+        Canvas.SetLeft(_selRing, at.Value.X - radius);
+        Canvas.SetTop(_selRing, at.Value.Y - radius);
+        _selRing.IsVisible = true;
     }
 
     void UpdateHint()
     {
         if (_sky.InitError != null) return;
+        if (_draw.IsChecked == true) { _hint.Text = "Drawing: drag an outline on the sky and let go."; return; }
         string[] compass = { "south", "south-west", "west", "north-west", "north", "north-east", "east", "south-east" };
         double yaw = ((_sky.Yaw % 360) + 360) % 360;
         string facing = compass[(int)Math.Round(yaw / 45) % 8];
-        _hint.Text = $"Drag to look, scroll to zoom, double-click for 70\u00B0.   Field of view {_sky.Fov:0}\u00B0, facing {facing}, pitch {_sky.Pitch:0}\u00B0";
+        string sel = _selected == null
+            ? "Click the sun, a planet, a shape or an object to drag it."
+            : $"{_selected} selected: drag to move, Ctrl+scroll to resize, Shift+scroll to turn.";
+        _hint.Text = $"Drag empty sky to look, scroll to zoom, double-click for 70\u00B0.  {sel}\nField of view {_sky.Fov:0}\u00B0, facing {facing}, pitch {_sky.Pitch:0}\u00B0";
     }
 
     // ------------------------------------------------------------------ preset handling
@@ -194,12 +484,14 @@ internal sealed class MainWindow : Window
     void Changed()
     {
         _sky.Preset = _p;
+        UpdateOverlay();
         _sky.Redraw();
     }
 
     void SetPreset(SkyPreset p)
     {
         _p = p;
+        _selected = null;
         _loading = true;
         _name.Text = p.Name;
         _seed.Value = p.Seed;
@@ -212,47 +504,82 @@ internal sealed class MainWindow : Window
 
     static readonly FilePickerFileType JsonType = new("Sky preset") { Patterns = new[] { "*.json" } };
 
+    string? HomeFolder() => !string.IsNullOrWhiteSpace(_settings.ExportFolder) && Directory.Exists(_settings.ExportFolder) ? _settings.ExportFolder : null;
+
+    void UpdateFolderTip() =>
+        ToolTip.SetTip(_folder, HomeFolder() is { } home
+            ? $"Skies are saved in:\n{home}\nEach sky gets its own folder inside. Click to change."
+            : "Pick one folder to keep all your skies in. Export and Save preset then stop asking where to save.");
+
+    async Task<bool> ChooseExportFolder()
+    {
+        var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        {
+            Title = "Choose the folder to keep your skies in", AllowMultiple = false,
+        });
+        string? path = folders.Count > 0 ? folders[0].TryGetLocalPath() : null;
+        if (path == null) return false;
+        _settings.ExportFolder = path;
+        _settings.Save();
+        UpdateFolderTip();
+        _status.Text = "Skies will be saved in " + path;
+        return true;
+    }
+
+    void OpenExportFolder()
+    {
+        if (HomeFolder() is not { } home) { _status.Text = "No export folder chosen yet."; return; }
+        string sky = System.IO.Path.Combine(home, PresetIO.SafeFolderName(_p.Name));
+        try { Process.Start(new ProcessStartInfo { FileName = Directory.Exists(sky) ? sky : home, UseShellExecute = true }); }
+        catch (Exception ex) { _status.Text = "Could not open the folder: " + ex.Message; }
+    }
+
     async Task SavePreset()
     {
-        var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        string? path;
+        if (HomeFolder() is { } home)
         {
-            Title = "Save preset", SuggestedFileName = PresetIO.SafeFolderName(_p.Name) + ".json",
-            DefaultExtension = "json", FileTypeChoices = new[] { JsonType },
-        });
-        string? path = file?.TryGetLocalPath();
+            string dir = System.IO.Path.Combine(home, PresetIO.SafeFolderName(_p.Name));
+            Directory.CreateDirectory(dir);
+            path = System.IO.Path.Combine(dir, "sky.json");
+        }
+        else
+        {
+            var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = "Save preset", SuggestedFileName = PresetIO.SafeFolderName(_p.Name) + ".json",
+                DefaultExtension = "json", FileTypeChoices = new[] { JsonType },
+            });
+            path = file?.TryGetLocalPath();
+        }
         if (path == null) return;
         try
         {
             await File.WriteAllTextAsync(path, PresetIO.ToJson(_p));
-            _status.Text = "Saved " + Path.GetFileName(path);
+            _status.Text = "Saved " + path;
         }
         catch (Exception ex) { _status.Text = "Save failed: " + ex.Message; }
     }
 
     async Task LoadPreset()
     {
-        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = "Load preset (sky.json)", AllowMultiple = false, FileTypeFilter = new[] { JsonType },
-        });
+        var options = new FilePickerOpenOptions { Title = "Load preset (sky.json)", AllowMultiple = false, FileTypeFilter = new[] { JsonType } };
+        if (HomeFolder() is { } home) options.SuggestedStartLocation = await StorageProvider.TryGetFolderFromPathAsync(home);
+        var files = await StorageProvider.OpenFilePickerAsync(options);
         string? path = files.Count > 0 ? files[0].TryGetLocalPath() : null;
         if (path == null) return;
         try
         {
             SetPreset(PresetIO.FromJson(await File.ReadAllTextAsync(path)));
-            _status.Text = "Loaded " + Path.GetFileName(path);
+            _status.Text = "Loaded " + System.IO.Path.GetFileName(path);
         }
         catch (Exception ex) { _status.Text = "Load failed: " + ex.Message; }
     }
 
     async Task Export()
     {
-        var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
-        {
-            Title = "Choose where the sky folder goes", AllowMultiple = false,
-        });
-        string? parent = folders.Count > 0 ? folders[0].TryGetLocalPath() : null;
-        if (parent == null) return;
+        if (HomeFolder() == null && !await ChooseExportFolder()) return;
+        string parent = HomeFolder()!;
         _status.Text = "Exporting...";
         try
         {
@@ -260,269 +587,5 @@ internal sealed class MainWindow : Window
             _status.Text = "Exported to " + dir;
         }
         catch (Exception ex) { _status.Text = "Export failed: " + ex.Message; }
-    }
-
-    // ------------------------------------------------------------------ side panel
-
-    void RebuildSide()
-    {
-        _side.Children.Clear();
-
-        _side.Children.Add(Section("Background", () => _p.Background.Enabled, v => _p.Background.Enabled = v, b =>
-        {
-            ColorRow(b, "Top colour", () => _p.Background.Top, v => _p.Background.Top = v);
-            ColorRow(b, "Bottom colour", () => _p.Background.Bottom, v => _p.Background.Bottom = v);
-            SliderRow(b, "Blend sharpness", 1, 12, () => _p.Background.Sharpness, v => _p.Background.Sharpness = v);
-        }));
-
-        var s = _p.Stars;
-        _side.Children.Add(Section("Stars", () => s.Enabled, v => s.Enabled = v, b =>
-        {
-            SliderRow(b, "Count", 0, 20000, () => s.Count, v => s.Count = (int)v, "0", true);
-            SliderRow(b, "Smallest size", 1, 4, () => s.MinSize, v => s.MinSize = v);
-            SliderRow(b, "Largest size", 1, 8, () => s.MaxSize, v => s.MaxSize = v);
-            SliderRow(b, "Brightness", 0, 2, () => s.Brightness, v => s.Brightness = v);
-            SliderRow(b, "Dim vs bright", 0, 1, () => s.BrightnessSpread, v => s.BrightnessSpread = v);
-            SliderRow(b, "Coolest colour", -1, 1, () => s.ColorMin, v => s.ColorMin = v);
-            SliderRow(b, "Warmest colour", -1, 1, () => s.ColorMax, v => s.ColorMax = v);
-            SliderRow(b, "Colour strength", 0, 1, () => s.ColorStrength, v => s.ColorStrength = v);
-            SliderRow(b, "Clustering", 0, 1, () => s.Clustering, v => s.Clustering = v);
-            SliderRow(b, "Band axis yaw", -180, 180, () => s.BandYaw, v => s.BandYaw = v, "0");
-            SliderRow(b, "Band axis pitch", -90, 90, () => s.BandPitch, v => s.BandPitch = v, "0");
-            SliderRow(b, "Band width", 2, 45, () => s.BandWidth, v => s.BandWidth = v, "0.0");
-        }));
-
-        for (int i = 0; i < _p.Nebulae.Count; i++)
-        {
-            var n = _p.Nebulae[i];
-            _side.Children.Add(Section("Nebula " + (i + 1), () => n.Enabled, v => n.Enabled = v, b =>
-            {
-                ColorRow(b, "Colour 1", () => n.Color1, v => n.Color1 = v);
-                ColorRow(b, "Colour 2", () => n.Color2, v => n.Color2 = v);
-                CheckRow(b, "Use a third colour (bright cores)", () => n.UseThirdColor, v => n.UseThirdColor = v);
-                ColorRow(b, "Colour 3", () => n.Color3, v => n.Color3 = v);
-                SliderRow(b, "Density", 0, 1, () => n.Density, v => n.Density = v);
-                SliderRow(b, "Scale", 0.5, 8, () => n.Scale, v => n.Scale = v);
-                SliderRow(b, "Softness", 0, 1, () => n.Softness, v => n.Softness = v);
-                SliderRow(b, "Detail", 1, 8, () => n.Detail, v => n.Detail = (int)v, "0", true);
-                SliderRow(b, "Fluidity", 0, 1, () => n.Fluidity, v => n.Fluidity = v);
-                SliderRow(b, "Strength", 0, 1.5, () => n.Strength, v => n.Strength = v);
-                CheckRow(b, "Confine to a band", () => n.BandEnabled, v => n.BandEnabled = v);
-                SliderRow(b, "Band axis yaw", -180, 180, () => n.BandYaw, v => n.BandYaw = v, "0");
-                SliderRow(b, "Band axis pitch", -90, 90, () => n.BandPitch, v => n.BandPitch = v, "0");
-                SliderRow(b, "Band width", 3, 60, () => n.BandWidth, v => n.BandWidth = v, "0.0");
-            }));
-        }
-
-        var sun = _p.Sun;
-        _side.Children.Add(Section("Sun", () => sun.Enabled, v => sun.Enabled = v, b =>
-        {
-            SliderRow(b, "Yaw", -180, 180, () => sun.Yaw, v => sun.Yaw = v, "0.0");
-            SliderRow(b, "Pitch", -90, 90, () => sun.Pitch, v => sun.Pitch = v, "0.0");
-            SliderRow(b, "Size", 0.5, 15, () => sun.Size, v => sun.Size = v, "0.0");
-            ColorRow(b, "Colour", () => sun.Color, v => sun.Color = v);
-            SliderRow(b, "Glow size", 1, 60, () => sun.GlowSize, v => sun.GlowSize = v, "0.0");
-            SliderRow(b, "Glow strength", 0, 2, () => sun.GlowStrength, v => sun.GlowStrength = v);
-            b.Children.Add(new TextBlock { Text = "The sun direction lights the planets, even when the sun is off.", Opacity = 0.6, FontSize = 11, TextWrapping = TextWrapping.Wrap });
-        }));
-
-        var pl = _p.Planets;
-        _side.Children.Add(Section($"Planets and moons ({pl.Bodies.Count} of {PlanetSettings.MaxBodies})", () => pl.Enabled, v => pl.Enabled = v, b =>
-        {
-            SliderRow(b, "Minimum spacing", 5, 90, () => pl.MinSpacing, v => pl.MinSpacing = v, "0");
-            var row = new WrapPanel();
-            var rand = new Button { Content = "Randomise planets", Margin = new Thickness(0, 0, 6, 4) };
-            rand.Click += (_, _) =>
-            {
-                if (pl.Bodies.Count == 0)
-                    for (int k = 0; k < 3; k++) pl.Bodies.Add(Planets.RandomBody(_p, k));
-                pl.Layout++;
-                Planets.Randomise(_p);
-                RebuildSide();
-                Changed();
-            };
-            row.Children.Add(rand);
-            var add = new Button { Content = "Add planet", IsEnabled = pl.Bodies.Count < PlanetSettings.MaxBodies, Margin = new Thickness(0, 0, 6, 4) };
-            add.Click += (_, _) =>
-            {
-                pl.Bodies.Add(Planets.RandomBody(_p, pl.Bodies.Count));
-                _expanded["Planet " + pl.Bodies.Count] = true;
-                RebuildSide();
-                Changed();
-            };
-            row.Children.Add(add);
-            b.Children.Add(row);
-
-            for (int i = 0; i < pl.Bodies.Count; i++)
-            {
-                var body = pl.Bodies[i];
-                b.Children.Add(Group("Planet " + (i + 1), pb =>
-                {
-                    SliderRow(pb, "Yaw", -180, 180, () => body.Yaw, v => body.Yaw = v, "0.0");
-                    SliderRow(pb, "Pitch", -90, 90, () => body.Pitch, v => body.Pitch = v, "0.0");
-                    SliderRow(pb, "Size", 0.5, 40, () => body.Size, v => body.Size = v, "0.0");
-                    ChoiceRow(pb, "Surface", PlanetSettings.StyleNames, () => body.Style, v => body.Style = v);
-                    ColorRow(pb, "Colour A", () => body.ColorA, v => body.ColorA = v);
-                    ColorRow(pb, "Colour B", () => body.ColorB, v => body.ColorB = v);
-                    ColorRow(pb, "Rim glow colour", () => body.RimColor, v => body.RimColor = v);
-                    SliderRow(pb, "Rim glow strength", 0, 2, () => body.RimStrength, v => body.RimStrength = v);
-                    CheckRow(pb, "Ring", () => body.Ring, v => body.Ring = v);
-                    ColorRow(pb, "Ring colour", () => body.RingColor, v => body.RingColor = v);
-                    SliderRow(pb, "Tilt", -90, 90, () => body.RingTilt, v => body.RingTilt = v, "0");
-                    SliderRow(pb, "Ring opening", -90, 90, () => body.RingOpening, v => body.RingOpening = v, "0");
-                    SliderRow(pb, "Ring width", 0.1, 1.5, () => body.RingWidth, v => body.RingWidth = v);
-                    var remove = new Button { Content = "Remove this planet" };
-                    remove.Click += (_, _) => { pl.Bodies.Remove(body); RebuildSide(); Changed(); };
-                    pb.Children.Add(remove);
-                }));
-            }
-        }, key: "Planets"));
-    }
-
-    Expander MakeExpander(string key, object header, Control body, bool defaultOpen)
-    {
-        var ex = new Expander
-        {
-            Header = header, Content = body,
-            IsExpanded = _expanded.TryGetValue(key, out bool open) ? open : defaultOpen || _expandAll,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-        };
-        ex.PropertyChanged += (_, e) => { if (e.Property == Expander.IsExpandedProperty) _expanded[key] = ex.IsExpanded; };
-        return ex;
-    }
-
-    /// <summary>A layer: on/off switch in the header, settings inside.</summary>
-    Control Section(string title, Func<bool> get, Action<bool> set, Action<StackPanel> build, string? key = null)
-    {
-        var body = new StackPanel { Spacing = 2 };
-        build(body);
-        var sw = new CheckBox { IsChecked = get(), Content = title, FontWeight = FontWeight.SemiBold };
-        ToolTip.SetTip(sw, "Switch this layer on or off");
-        sw.IsCheckedChanged += (_, _) => { set(sw.IsChecked == true); Changed(); };
-        return MakeExpander(key ?? title, sw, body, false);
-    }
-
-    Control Group(string title, Action<StackPanel> build)
-    {
-        var body = new StackPanel { Spacing = 2 };
-        build(body);
-        return MakeExpander(title, title, body, false);
-    }
-
-    static Grid Row(string label, Control editor, Control? right = null)
-    {
-        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("118,*,46"), MinHeight = 30 };
-        var text = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, FontSize = 12 };
-        grid.Children.Add(text);
-        Grid.SetColumn(editor, 1);
-        grid.Children.Add(editor);
-        if (right != null) { Grid.SetColumn(right, 2); grid.Children.Add(right); }
-        return grid;
-    }
-
-    void SliderRow(StackPanel body, string label, double min, double max, Func<double> get, Action<double> set,
-        string format = "0.00", bool whole = false)
-    {
-        var value = new TextBlock
-        {
-            Text = get().ToString(format, CultureInfo.InvariantCulture), FontSize = 12,
-            TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
-        };
-        var slider = new Slider { Minimum = min, Maximum = max, Value = Math.Clamp(get(), min, max), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, -8) };
-        slider.PropertyChanged += (_, e) =>
-        {
-            if (e.Property != RangeBase.ValueProperty) return;
-            double v = whole ? Math.Round(slider.Value) : Math.Round(slider.Value, 4);
-            set(v);
-            value.Text = v.ToString(format, CultureInfo.InvariantCulture);
-            Changed();
-        };
-        body.Children.Add(Row(label, slider, value));
-    }
-
-    void CheckRow(StackPanel body, string label, Func<bool> get, Action<bool> set)
-    {
-        var cb = new CheckBox { IsChecked = get(), Content = label, FontSize = 12 };
-        cb.IsCheckedChanged += (_, _) => { set(cb.IsChecked == true); Changed(); };
-        body.Children.Add(cb);
-    }
-
-    void ChoiceRow(StackPanel body, string label, string[] names, Func<int> get, Action<int> set)
-    {
-        var box = new ComboBox { ItemsSource = names, SelectedIndex = Math.Clamp(get(), 0, names.Length - 1), HorizontalAlignment = HorizontalAlignment.Stretch };
-        box.SelectionChanged += (_, _) => { if (box.SelectedIndex >= 0) { set(box.SelectedIndex); Changed(); } };
-        body.Children.Add(Row(label, box));
-    }
-
-    void ColorRow(StackPanel body, string label, Func<string> get, Action<string> set)
-    {
-        Color start = Color.TryParse(get(), out var parsed) ? parsed : Colors.Magenta;
-        var swatch = new Border { Height = 18, MinWidth = 120, CornerRadius = new CornerRadius(3), Background = new SolidColorBrush(start) };
-        var button = new Button { Content = swatch, Padding = new Thickness(3), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        var hexText = new TextBlock { Text = get(), FontSize = 11, Opacity = 0.7, VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right };
-
-        var hsv = start.ToHsv();
-        var hue = new Slider { Minimum = 0, Maximum = 360, Value = hsv.H, Width = 220 };
-        var sat = new Slider { Minimum = 0, Maximum = 1, Value = hsv.S, Width = 220 };
-        var val = new Slider { Minimum = 0, Maximum = 1, Value = hsv.V, Width = 220 };
-        var hexBox = new TextBox { Text = get(), Width = 110 };
-        bool busy = false;
-
-        void Apply(Color c)
-        {
-            string hex = $"#{c.R:x2}{c.G:x2}{c.B:x2}";
-            set(hex);
-            swatch.Background = new SolidColorBrush(c);
-            hexText.Text = hex;
-            Changed();
-        }
-
-        void FromSliders()
-        {
-            if (busy) return;
-            busy = true;
-            var c = new HsvColor(1, hue.Value, sat.Value, val.Value).ToRgb();
-            hexBox.Text = $"#{c.R:x2}{c.G:x2}{c.B:x2}";
-            Apply(c);
-            busy = false;
-        }
-
-        void FromHex()
-        {
-            if (busy) return;
-            string t = (hexBox.Text ?? "").Trim();
-            if (!t.StartsWith('#')) t = "#" + t;
-            if (t.Length != 7 || !Color.TryParse(t, out var c)) return;
-            busy = true;
-            var h = c.ToHsv();
-            hue.Value = h.H; sat.Value = h.S; val.Value = h.V;
-            Apply(c);
-            busy = false;
-        }
-
-        foreach (var sl in new[] { hue, sat, val })
-            sl.PropertyChanged += (_, e) => { if (e.Property == RangeBase.ValueProperty) FromSliders(); };
-        hexBox.LostFocus += (_, _) => FromHex();
-        hexBox.KeyDown += (_, e) => { if (e.Key == Key.Enter) FromHex(); };
-
-        var panel = new StackPanel { Spacing = 2, Margin = new Thickness(4) };
-        panel.Children.Add(new TextBlock { Text = "Hue" });
-        panel.Children.Add(hue);
-        panel.Children.Add(new TextBlock { Text = "Saturation" });
-        panel.Children.Add(sat);
-        panel.Children.Add(new TextBlock { Text = "Brightness" });
-        panel.Children.Add(val);
-        panel.Children.Add(new TextBlock { Text = "Hex code (press Enter)" });
-        panel.Children.Add(hexBox);
-        button.Flyout = new Flyout { Content = panel, Placement = PlacementMode.LeftEdgeAlignedTop };
-
-        var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("118,*,60"), MinHeight = 30 };
-        grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, FontSize = 12 });
-        Grid.SetColumn(button, 1);
-        grid.Children.Add(button);
-        Grid.SetColumn(hexText, 2);
-        grid.Children.Add(hexText);
-        body.Children.Add(grid);
     }
 }

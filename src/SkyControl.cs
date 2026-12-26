@@ -14,6 +14,8 @@ internal sealed class SkyControl : OpenGlControlBase
     public double Fov { get; set; } = 70;
     /// <summary>Extra turn around the vertical axis for "Preview spin". Never used by export.</summary>
     public double Spin { get; set; }
+    /// <summary>Clock for "Preview motion" (moving patterns). Never used by export.</summary>
+    public double Time { get; set; }
     public string? InitError { get; private set; }
     public event Action? InitFailed;
 
@@ -50,7 +52,11 @@ internal sealed class SkyControl : OpenGlControlBase
     {
         try
         {
-            _renderer = new SkyRenderer(new GL(gl.GetProcAddress), GlVersion.Type == GlProfileType.OpenGLES);
+            var g = new GL(gl.GetProcAddress)
+            {
+                CacheFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SkyboxGenerator", "shaders"),
+            };
+            _renderer = new SkyRenderer(g, GlVersion.Type == GlProfileType.OpenGLES);
             InitError = null;
         }
         catch (Exception ex)
@@ -80,6 +86,6 @@ internal sealed class SkyControl : OpenGlControlBase
         int w = Math.Max(1, (int)Math.Round(Bounds.Width * scale));
         int h = Math.Max(1, (int)Math.Round(Bounds.Height * scale));
         Camera.Basis(Yaw + Spin, Pitch, out var f, out var r, out var u);
-        _renderer.RenderView(Preset, f, r, u, Fov, new RenderTarget(fb, w, h));
+        _renderer.RenderView(Preset, f, r, u, Fov, new RenderTarget(fb, w, h), Time);
     }
 }

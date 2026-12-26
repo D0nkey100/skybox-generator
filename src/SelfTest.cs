@@ -10,7 +10,7 @@ namespace SkyboxGenerator;
 /// </summary>
 internal static class SelfTest
 {
-    public static async Task<bool> Run(SkyControl sky, string outDir)
+    public static async Task<bool> Run(SkyControl sky, string outDir, MainWindow win)
     {
         Directory.CreateDirectory(outDir);
         var log = new StringBuilder();
@@ -215,6 +215,17 @@ internal static class SelfTest
                 p.Sun.Yaw = -90; p.Sun.Pitch = 0;                                 // the sun in the middle of the east face...
                 p.Sun.Yaw = -45;                                                  // ...moved onto the south/east edge
 
+                var star = ShapeFactory.Make("Star (5 points)", 1);
+                star.Yaw = 135; star.Pitch = 35; star.Size = 14; star.Fill = 5; star.Border = 4; star.Glow = 0.6;   // on the west/north/up corner
+                var hole = ShapeFactory.Make("Circle", 1);
+                hole.Yaw = 90; hole.Pitch = -45; hole.Size = 16; hole.Fill = 10; hole.Border = 0; hole.Glow = 0;     // across the west/down edge
+                var hex = ShapeFactory.Make("Hexagon", 1);
+                hex.Yaw = 180; hex.Pitch = 0; hex.Size = 12; hex.Fill = 4; hex.Border = 7; hex.Wobble = 0.4; hex.BehindPlanets = true;
+                p.Shapes.Items.AddRange(new[] { star, hole, hex });
+                p.Models.Items.Add(new SkyModel { Kind = "Triad", Yaw = -135, Pitch = -35, Size = 14 });           // on the east/north/down corner
+                p.Models.Items.Add(new SkyModel { Kind = "Convergence", Yaw = -90, Pitch = 45, Size = 12 });       // across the east/up edge
+                p.Stars.Sparkle = 0.6; p.Sun.Rays = 8; p.Background.HorizonGlow = 0.3; p.Nebulae[0].Style = 1;
+
                 string dir = await Exporter.Export(p, sky, outDir);
                 var faces = new byte[6][];
                 int N = 0;
@@ -231,7 +242,7 @@ internal static class SelfTest
                 Check("5 sky.json reloads", PresetIO.ToJson(PresetIO.FromJson(File.ReadAllText(Path.Combine(dir, "sky.json")))) == PresetIO.ToJson(p), "the exported preset equals the one that was exported");
 
                 // 5a: put the six files back on a cube and compare with the live preview camera.
-                foreach (var (yaw, pitch, label) in new[] { (35.0, 25.0, "corner"), (-45.0, 5.0, "sun"), (120.0, -60.0, "down"), (10.0, 80.0, "up") })
+                foreach (var (yaw, pitch, label) in new[] { (35.0, 25.0, "corner"), (-45.0, 5.0, "sun"), (120.0, -60.0, "down"), (10.0, 80.0, "up"), (135.0, 30.0, "shapes"), (-110.0, 0.0, "objects") })
                 {
                     const int W = 1600, H = 900;
                     const double fov = 70;
@@ -304,7 +315,8 @@ internal static class SelfTest
 
             // ---------------------------------------------------------------- step 6: presets
             {
-                var p = Examples.ColourfulNebula();
+                var p = Examples.StrangeSky();
+                p.Nebulae[1] = Examples.ColourfulNebula().Nebulae[0];
                 p.Planets.Bodies.Add(Planets.RandomBody(p, 0));
                 p.Stars.MinSize = 1.2345678901234; p.Nebulae[0].Fluidity = 1.0 / 3.0;
                 string path = Path.Combine(outDir, "preset_roundtrip.json");
@@ -312,7 +324,7 @@ internal static class SelfTest
                 File.WriteAllText(path, saved);
                 var before = await Shot(p, 30, 20, 70, 640, 360);
 
-                p.Seed++; p.Stars.Count = 10; p.Nebulae[0].Color1 = "#ffffff"; p.Background.Top = "#ff0000"; p.Planets.Bodies.Clear(); p.Sun.Enabled = true;
+                p.Seed++; p.Stars.Count = 10; p.Nebulae[0].Color1 = "#ffffff"; p.Background.Top = "#ff0000"; p.Planets.Bodies.Clear(); p.Shapes.Items.RemoveAt(0); p.Models.Items[0].Kind = "Comet";
                 var changed = await Shot(p, 30, 20, 70, 640, 360);
 
                 var loaded = PresetIO.FromJson(File.ReadAllText(path));
@@ -324,11 +336,70 @@ internal static class SelfTest
                 for (int i = 0; i < Examples.All.Length; i++)
                 {
                     var ex = Examples.All[i].Make();
-                    var img = await Shot(ex, i == 2 ? 14 : 20, 12, 70, 1280, 720);
+                    var img = await Shot(ex, i == 2 ? 14 : i == 3 ? 5 : 20, 12, i == 3 ? 100 : 70, 1280, 720);
                     ImageIO.WritePng(Path.Combine(outDir, $"step6_example_{i + 1}.png"), img, 1280, 720);
                     bool round = PresetIO.ToJson(PresetIO.FromJson(PresetIO.ToJson(ex))) == PresetIO.ToJson(ex);
                     Check($"6 example preset \"{Examples.All[i].Name}\"", round && MeanDiff(img, new byte[img.Length]) > 1, "loads and draws something");
                 }
+            }
+
+            // ---------------------------------------------------------------- step 7: mouse (acts through the same code the real mouse uses)
+            {
+                await Task.Delay(300);
+                var size = win.PreviewSize;
+                double Ang(Vector3 a, Vector3 b) => Math.Acos(Math.Clamp(Vector3.Dot(a, b), -1f, 1f)) * 180 / Math.PI;
+
+                win.TestLoad(Examples.RingedPlanet());
+                var body = win.Current.Planets.Bodies[0];
+                var at = win.TestScreenAt(Camera.Dir(body.Yaw, body.Pitch))!.Value;
+                var to = new Avalonia.Point(at.X - 260, at.Y + 150);
+                win.TestPress(at);
+                for (int k = 1; k <= 10; k++) win.TestMove(new Avalonia.Point(at.X + (to.X - at.X) * k / 10, at.Y + (to.Y - at.Y) * k / 10));
+                win.TestRelease();
+                double miss = Ang(Camera.Dir(body.Yaw, body.Pitch), win.TestDirAt(to));
+                Check("7 dragging a planet moves it", win.SelectedKey == "Planet 1" && miss < 0.3 && win.TestCameraYaw == 0,
+                    $"the planet followed the mouse to within {F(miss)} degrees; the view did not turn");
+
+                double before = body.Size;
+                win.TestWheel(1, true, false);
+                Check("7 Ctrl+scroll resizes the selected planet", Math.Abs(win.Current.Planets.Bodies[0].Size - before * 1.08) < 0.02, $"size {F(before)} -> {F(win.Current.Planets.Bodies[0].Size)}");
+
+                var sunDir = Camera.Dir(win.Current.Sun.Yaw, win.Current.Sun.Pitch);
+                var sunAt = win.TestScreenAt(sunDir);
+                if (sunAt != null)
+                {
+                    win.TestPress(sunAt.Value); win.TestMove(new Avalonia.Point(sunAt.Value.X + 90, sunAt.Value.Y + 40)); win.TestRelease();
+                    Check("7 dragging the sun moves it", win.SelectedKey == "Sun" && Ang(sunDir, Camera.Dir(win.Current.Sun.Yaw, win.Current.Sun.Pitch)) > 2, "the sun moved and is selected");
+                }
+
+                var (py, pp) = (win.Current.Planets.Bodies[0].Yaw, win.Current.Planets.Bodies[0].Pitch);
+                var empty = new Avalonia.Point(size.Width * 0.5, size.Height * 0.93);
+                win.TestPress(empty); win.TestMove(new Avalonia.Point(empty.X + 150, empty.Y)); win.TestRelease();
+                Check("7 dragging empty sky looks around", win.SelectedKey == null && Math.Abs(win.TestCameraYaw) > 3 && win.Current.Planets.Bodies[0].Yaw == py && win.Current.Planets.Bodies[0].Pitch == pp,
+                    $"the view turned {F(Math.Abs(win.TestCameraYaw))} degrees, nothing moved, nothing selected");
+
+                win.TestLoad(Examples.ColdStarfield());
+                win.TestDrawMode(true);
+                double cx = size.Width / 2, cy = size.Height / 2, rad = Math.Min(size.Width, size.Height) * 0.2;
+                win.TestPress(new Avalonia.Point(cx + rad, cy));
+                for (int k = 1; k < 60; k++) win.TestMove(new Avalonia.Point(cx + rad * Math.Cos(k * 6.2832 / 60), cy + rad * Math.Sin(k * 6.2832 / 60)));
+                win.TestRelease();
+                var shapes = win.Current.Shapes.Items;
+                double expect = Math.Atan(rad / (size.Height / 2) * Math.Tan(35 * Math.PI / 180)) * 180 / Math.PI;
+                bool drawn = shapes.Count == 1 && shapes[0].Kind == "Drawn" && shapes[0].Points.Count == 64
+                             && Math.Abs(shapes[0].Size - expect) < expect * 0.08 && Ang(Camera.Dir(shapes[0].Yaw, shapes[0].Pitch), Camera.Dir(0, 0)) < 1.5;
+                Check("7 drawing an outline makes a shape", drawn && win.SelectedKey == "Shape 1",
+                    shapes.Count == 1 ? $"a drawn circle became a 32-corner shape, size {F(shapes[0].Size)} degrees (expected about {F(expect)}), where it was drawn" : $"{shapes.Count} shapes");
+                ImageIO.WritePng(Path.Combine(outDir, "step7_drawn_shape.png"), await Shot(win.Current, 0, 0, 70, 960, 540), 960, 540);
+
+                var strange = Examples.StrangeSky();
+                win.TestLoad(strange);
+                string look0 = PresetIO.ToJson(win.Current);
+                var places = win.Current.Shapes.Items.Select(x => (x.Yaw, x.Pitch, x.Size)).Concat(win.Current.Planets.Bodies.Select(x => (x.Yaw, x.Pitch, x.Size))).ToArray();
+                Randomiser.Apply(win.Current, new Random(5));
+                var places2 = win.Current.Shapes.Items.Select(x => (x.Yaw, x.Pitch, x.Size)).Concat(win.Current.Planets.Bodies.Select(x => (x.Yaw, x.Pitch, x.Size))).ToArray();
+                Check("7 Random look changes colours, keeps places", PresetIO.ToJson(win.Current) != look0 && places.SequenceEqual(places2), "settings changed; every position and size stayed");
+                ImageIO.WritePng(Path.Combine(outDir, "step7_random_look.png"), await Shot(win.Current, 5, 12, 100, 1280, 720), 1280, 720);
             }
         }
         catch (Exception ex)
@@ -337,6 +408,7 @@ internal static class SelfTest
             log.AppendLine("[FAIL] stopped by an error: " + ex);
         }
 
+        try { log.AppendLine().Append(await Gl(r => r.BuildLog.ToString())); } catch { }
         log.Insert(0, (all ? "ALL CHECKS PASSED" : "SOME CHECKS FAILED") + Environment.NewLine + Environment.NewLine);
         File.WriteAllText(Path.Combine(outDir, "report.txt"), log.ToString());
         return all;

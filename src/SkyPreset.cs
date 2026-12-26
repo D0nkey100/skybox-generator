@@ -17,6 +17,8 @@ public sealed class SkyPreset
     public List<NebulaSettings> Nebulae { get; set; } = new() { new(), new(), new() };
     public SunSettings Sun { get; set; } = new();
     public PlanetSettings Planets { get; set; } = new();
+    public ShapeLayer Shapes { get; set; } = new();
+    public ModelLayer Models { get; set; } = new();
 
     public SkyPreset Clone() => PresetIO.FromJson(PresetIO.ToJson(this));
 }
@@ -27,6 +29,10 @@ public sealed class BackgroundSettings
     public string Top { get; set; } = "#03040c";
     public string Bottom { get; set; } = "#0a1024";
     public double Sharpness { get; set; } = 1.0;
+    public bool UseMiddle { get; set; } = false;
+    public string Middle { get; set; } = "#1a1040";
+    public double HorizonGlow { get; set; } = 0.0;
+    public string HorizonColor { get; set; } = "#3a5fb0";
 }
 
 public sealed class StarSettings
@@ -46,6 +52,8 @@ public sealed class StarSettings
     public double BandYaw { get; set; } = 30;
     public double BandPitch { get; set; } = 50;
     public double BandWidth { get; set; } = 12;
+    /// <summary>Cross-shaped glints on the bigger stars.</summary>
+    public double Sparkle { get; set; } = 0.0;
 }
 
 public sealed class NebulaSettings
@@ -65,6 +73,11 @@ public sealed class NebulaSettings
     public double BandYaw { get; set; } = 30;
     public double BandPitch { get; set; } = 50;
     public double BandWidth { get; set; } = 20;
+    /// <summary>0 clouds, 1 filaments, 2 cells.</summary>
+    public int Style { get; set; } = 0;
+    public double Contrast { get; set; } = 0.0;
+
+    public static readonly string[] StyleNames = { "Clouds", "Filaments", "Cells" };
 }
 
 public sealed class SunSettings
@@ -76,6 +89,8 @@ public sealed class SunSettings
     public string Color { get; set; } = "#ffe9b8";
     public double GlowSize { get; set; } = 14;
     public double GlowStrength { get; set; } = 0.6;
+    public int Rays { get; set; } = 0;
+    public double RayLength { get; set; } = 1.0;
 }
 
 public sealed class PlanetBody
@@ -85,7 +100,7 @@ public sealed class PlanetBody
     public double Size { get; set; } = 6;
     public string ColorA { get; set; } = "#b98a5e";
     public string ColorB { get; set; } = "#6e4a34";
-    /// <summary>0 plain, 1 banded, 2 cratered, 3 cloudy.</summary>
+    /// <summary>Index into PlanetSettings.StyleNames.</summary>
     public int Style { get; set; } = 0;
     public string RimColor { get; set; } = "#7fb4ff";
     public double RimStrength { get; set; } = 0.4;
@@ -104,12 +119,92 @@ public sealed class PlanetSettings
     public List<PlanetBody> Bodies { get; set; } = new();
 
     public const int MaxBodies = 8;
-    public static readonly string[] StyleNames = { "Plain", "Banded", "Cratered", "Cloudy" };
+    public static readonly string[] StyleNames = { "Plain", "Banded", "Cratered", "Cloudy", "Lava", "Ice", "Earth-like", "Storm gas" };
+}
+
+/// <summary>A flat shape on the sky (drawn by hand or picked from a list) with a shader fill and border.</summary>
+public sealed class SkyShape
+{
+    public string Kind { get; set; } = "Circle";
+    public double Yaw { get; set; }
+    public double Pitch { get; set; }
+    /// <summary>Half-size in degrees.</summary>
+    public double Size { get; set; } = 10;
+    public double Rotation { get; set; } = 0;
+    /// <summary>Outline as x0, y0, x1, y1 ... in -1..1 (at most 32 corners).</summary>
+    public List<double> Points { get; set; } = new();
+    public int Fill { get; set; } = 4;
+    public string FillColorA { get; set; } = "#40c8ff";
+    public string FillColorB { get; set; } = "#7a2cff";
+    public double FillScale { get; set; } = 1.0;
+    public double Opacity { get; set; } = 1.0;
+    public int Border { get; set; } = 2;
+    public string BorderColorA { get; set; } = "#ffffff";
+    public string BorderColorB { get; set; } = "#ff60d0";
+    public double BorderWidth { get; set; } = 0.06;
+    public double Glow { get; set; } = 0.4;
+    public double Wobble { get; set; } = 0.0;
+    /// <summary>Which moment of the moving patterns is frozen into the export (0..1).</summary>
+    public double Phase { get; set; } = 0.0;
+    public bool Additive { get; set; } = false;
+    public bool BehindPlanets { get; set; } = false;
+
+    public const int MaxCorners = 32;
+    public static readonly string[] FillNames =
+    {
+        "None", "Solid", "Gradient", "Edge fade", "Nebula", "Plasma", "Stripes", "Contour rings", "Spiral galaxy",
+        "Vortex", "Black hole", "Cells", "Glitter", "Checker", "Rainbow",
+    };
+    public static readonly string[] BorderNames =
+    {
+        "None", "Line", "Neon", "Dashes", "Electric", "Rainbow flow", "Double", "Beads", "Flames", "Two-colour sweep",
+    };
+}
+
+public sealed class ShapeLayer
+{
+    public bool Enabled { get; set; } = true;
+    public List<SkyShape> Items { get; set; } = new();
+    public const int Max = 12;
+}
+
+/// <summary>A glowing 3D object made of light strands (knots, ribbons, pulsars ...), built by maths.</summary>
+public sealed class SkyModel
+{
+    public string Kind { get; set; } = "Core";
+    public double Yaw { get; set; }
+    public double Pitch { get; set; }
+    public double Size { get; set; } = 8;
+    public double RotX { get; set; } = 20;
+    public double RotY { get; set; } = 30;
+    public double RotZ { get; set; } = 0;
+    public string ColorA { get; set; } = "#ffffff";
+    public string ColorB { get; set; } = "#3894ff";
+    public string ColorC { get; set; } = "#9e47ff";
+    public double Brightness { get; set; } = 1.0;
+    /// <summary>Which moment of its motion is frozen into the export (0..1).</summary>
+    public double Moment { get; set; } = 0.0;
+    /// <summary>For Nexus and Convergence: 0 streaks, 1 ribbons, 2 wide ribbons.</summary>
+    public int Variant { get; set; } = 0;
+
+    public static readonly string[] Kinds =
+    {
+        "Core", "Streaks", "Ribbons", "Wide ribbons", "Nexus", "Continuum", "Triad", "Convergence",
+        "Pulsar", "Comet", "Binary star", "Ringworld",
+    };
+    public static readonly string[] VariantNames = { "Streaks", "Ribbons", "Wide ribbons" };
+}
+
+public sealed class ModelLayer
+{
+    public bool Enabled { get; set; } = true;
+    public List<SkyModel> Items { get; set; } = new();
+    public const int Max = 12;
 }
 
 public static class PresetIO
 {
-    public const int CurrentVersion = 1;
+    public const int CurrentVersion = 2;
 
     static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
@@ -123,6 +218,14 @@ public static class PresetIO
         p.Sun ??= new();
         p.Planets ??= new();
         p.Planets.Bodies ??= new();
+        p.Shapes ??= new();
+        p.Shapes.Items ??= new();
+        p.Models ??= new();
+        p.Models.Items ??= new();
+        foreach (var sh in p.Shapes.Items) sh.Points ??= new();
+        if (p.Shapes.Items.Count > ShapeLayer.Max) p.Shapes.Items.RemoveRange(ShapeLayer.Max, p.Shapes.Items.Count - ShapeLayer.Max);
+        if (p.Models.Items.Count > ModelLayer.Max) p.Models.Items.RemoveRange(ModelLayer.Max, p.Models.Items.Count - ModelLayer.Max);
+        p.FormatVersion = CurrentVersion;
         p.Nebulae ??= new();
         while (p.Nebulae.Count < 3) p.Nebulae.Add(new NebulaSettings());
         if (p.Nebulae.Count > 3) p.Nebulae.RemoveRange(3, p.Nebulae.Count - 3);

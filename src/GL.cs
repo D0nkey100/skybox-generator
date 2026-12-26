@@ -43,6 +43,8 @@ internal sealed unsafe class GL
     readonly delegate* unmanaged<int, int, int, int, int, int, void*, void> _readPixels;
     readonly delegate* unmanaged<void> _finish;
     readonly delegate* unmanaged<int, byte*> _getString;
+    readonly delegate* unmanaged<int, int, int*, int*, void*, void> _getProgramBinary;   // may be missing
+    readonly delegate* unmanaged<int, int, void*, int, void> _programBinary;              // may be missing
 
     public GL(Func<string, IntPtr> load)
     {
@@ -106,6 +108,8 @@ internal sealed unsafe class GL
         _readPixels = (delegate* unmanaged<int, int, int, int, int, int, void*, void>)P("glReadPixels");
         _finish = (delegate* unmanaged<void>)P("glFinish");
         _getString = (delegate* unmanaged<int, byte*>)P("glGetString");
+        _getProgramBinary = (delegate* unmanaged<int, int, int*, int*, void*, void>)(void*)load("glGetProgramBinary");
+        _programBinary = (delegate* unmanaged<int, int, void*, int, void>)(void*)load("glProgramBinary");
     }
 
     public void Viewport(int x, int y, int w, int h) => _viewport(x, y, w, h);
@@ -166,7 +170,64 @@ internal sealed unsafe class GL
         fixed (byte* p = bytes) return _getUniformLocation(program, p);
     }
 
+    /// <summary>Where finished shaders are kept, so only the first start has to build them. Null = no cache.</summary>
+    public string? CacheFolder;
+
     public int CompileProgram(string vertexSource, string fragmentSource, string label)
+    {
+        // Building these shaders can take seconds. A finished one is saved and loaded next time instead.
+        string? cacheFile = null;
+        if (CacheFolder != null && _getProgramBinary != null && _programBinary != null)
+        {
+            var hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(RendererName() + "\n" + vertexSource + "\n" + fragmentSource));
+            cacheFile = Path.Combine(CacheFolder, Convert.ToHexString(hash, 0, 12) + ".bin");
+            try
+            {
+                if (File.Exists(cacheFile))
+                {
+                    var blob = File.ReadAllBytes(cacheFile);
+                    int cached = _createProgram();
+                    int linked = 0;
+                    fixed (byte* b = blob)
+                    {
+                        _programBinary(cached, BitConverter.ToInt32(blob, 0), b + 4, blob.Length - 4);
+                        _getProgramiv(cached, LINK_STATUS, &linked);
+                    }
+                    while (_getError() != 0) { }
+                    if (linked != 0) return cached;
+                    _deleteProgram(cached);   // made by another driver version: build it again
+                }
+            }
+            catch { /* an unreadable cache file just means building again */ }
+        }
+
+        int built = BuildProgram(vertexSource, fragmentSource, label);
+        if (cacheFile != null)
+        {
+            try
+            {
+                int size = 0;
+                _getProgramiv(built, 0x8741, &size);   // PROGRAM_BINARY_LENGTH
+                if (size > 0)
+                {
+                    var blob = new byte[size + 4];
+                    int len = 0, format = 0;
+                    fixed (byte* b = blob) _getProgramBinary(built, size, &len, &format, b + 4);
+                    if (len > 0 && _getError() == 0)
+                    {
+                        BitConverter.TryWriteBytes(blob, format);
+                        Directory.CreateDirectory(CacheFolder!);
+                        File.WriteAllBytes(cacheFile, blob.AsSpan(0, len + 4).ToArray());
+                    }
+                }
+                while (_getError() != 0) { }
+            }
+            catch { /* not being able to save the cache only costs time next start */ }
+        }
+        return built;
+    }
+
+    int BuildProgram(string vertexSource, string fragmentSource, string label)
     {
         int vs = CompileShader(VERTEX_SHADER, vertexSource, label + " (vertex)");
         int fs = CompileShader(FRAGMENT_SHADER, fragmentSource, label + " (fragment)");

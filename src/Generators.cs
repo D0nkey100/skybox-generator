@@ -136,7 +136,43 @@ public static class Examples
         ("Sparse cold starfield", ColdStarfield),
         ("Dense colourful nebula", ColourfulNebula),
         ("Ringed planet with a sun", RingedPlanet),
+        ("Strange sky (shapes and objects)", StrangeSky),
     };
+
+    public static SkyPreset StrangeSky()
+    {
+        var p = new SkyPreset
+        {
+            Name = "Strange Sky",
+            Seed = 99,
+            Background = new() { Top = "#030210", Bottom = "#0d0520", Sharpness = 1.5, HorizonGlow = 0.25, HorizonColor = "#5a2a9a" },
+            Stars = new() { Count = 9000, MaxSize = 4.0, BrightnessSpread = 0.7, Sparkle = 0.6, ColorStrength = 0.7 },
+            Sun = new() { Enabled = true, Yaw = -70, Pitch = 30, Size = 2.2, Color = "#ffd9a0", GlowSize = 18, GlowStrength = 0.8, Rays = 8, RayLength = 1.6 },
+        };
+        p.Nebulae[0] = new() { Enabled = true, Color1 = "#3b1a7a", Color2 = "#0f5f8a", Style = 1, Density = 0.55, Scale = 2.4, Fluidity = 0.5, Strength = 0.7 };
+        p.Planets.Bodies.Add(new() { Yaw = 62, Pitch = 18, Size = 8, Style = 4, ColorA = "#2a1a16", ColorB = "#ff7a1a", RimColor = "#ff8040", RimStrength = 0.5 });
+        p.Planets.Bodies.Add(new() { Yaw = -28, Pitch = -12, Size = 6, Style = 6, ColorA = "#4f8a3a", ColorB = "#1f4fa8", RimColor = "#80c0ff", RimStrength = 0.8 });
+
+        SkyShape Shape(string kind, double yaw, double pitch, double size, int fill, int border, string a, string b, string ba, string bb)
+        {
+            var s = ShapeFactory.Make(kind, p.Seed);
+            s.Yaw = yaw; s.Pitch = pitch; s.Size = size; s.Fill = fill; s.Border = border;
+            s.FillColorA = a; s.FillColorB = b; s.BorderColorA = ba; s.BorderColorB = bb;
+            return s;
+        }
+        p.Shapes.Items.Add(Shape("Circle", 0, 28, 13, 10, 0, "#ffd9a0", "#ff5a1a", "#ffffff", "#ffffff"));        // black hole
+        p.Shapes.Items.Add(Shape("Circle", 28, 40, 9, 8, 0, "#fff0d0", "#6a8cff", "#ffffff", "#ffffff"));         // spiral galaxy
+        p.Shapes.Items.Add(Shape("Star (5 points)", -30, 22, 8, 5, 4, "#30e0ff", "#a030ff", "#80e0ff", "#ffffff")); // plasma star, electric edge
+        p.Shapes.Items.Add(Shape("Hexagon", 34, -6, 7, 9, 5, "#20ffb0", "#1040ff", "#ffffff", "#ffffff"));        // portal, rainbow edge
+        p.Shapes.Items.Add(Shape("Heart", -8, -24, 6, 12, 8, "#ff3070", "#ffb0d0", "#ff9030", "#ff2010"));        // glitter heart on fire
+        p.Shapes.Items[2].Glow = 0.6; p.Shapes.Items[0].Glow = 0.0; p.Shapes.Items[1].Glow = 0.0;
+
+        p.Models.Items.Add(new() { Kind = "Triad", Yaw = -52, Pitch = -6, Size = 9, RotX = 15, RotY = 20 });
+        p.Models.Items.Add(new() { Kind = "Continuum", Yaw = 58, Pitch = -22, Size = 8, RotX = 55, RotY = 10, ColorB = "#30ffd0", ColorC = "#ff40c0" });
+        p.Models.Items.Add(new() { Kind = "Pulsar", Yaw = -14, Pitch = 48, Size = 7, RotZ = 25 });
+        return p;
+    }
+
 
     public static SkyPreset ColdStarfield() => new()
     {
